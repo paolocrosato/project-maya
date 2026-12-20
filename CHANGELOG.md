@@ -4,6 +4,11 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.34 - unreleased
+
+### GLM-5.3-Flash (`glm5-next`)
+- **Mixed gate/up routed-expert quants (`gate:up`) load and run:** GGUFs whose routed experts use different ggml types for the gate and the up projections — llama.cpp b12600+ quantizes MoE experts with the gate at the requested type and up/down one precision step higher (e.g. Q4_K_M: Q4_K gate + Q6_K up/down; IQ2_XXS: IQ2_XXS gate + IQ3_XXS up/down) — are accepted by the packer (`tools/iq_pack.py` writes the `gate:up` row), the pack loader (`native_fmt_mixed`), and the fast path. Such layers' experts are computed on the CPU lane from the RAM tier (no VRAM slots, no helper ownership); the load refuses with a clear message when a mixed layer's experts do not all fit the RAM tier. Mixed MTP draft blocks leave the NextN block unloaded (drafting off). Tensor parallel and the mixed GPU decode path are not covered yet.
+
 ## v1.2.33 - 2026-12-20
 
 Focused on **Mistral 5 Nano** multi-GPU stability and vision reliability: fixes the CUDA tensor-parallel P2P AllReduce first-prompt hang (`#1916`), restores sampled multi-GPU MTP drafting acceptance (`#1926`), hardens vision GPU OOM fallback with `STOP` cancellation and progress heartbeats (`#1915`), and enables per-picture KV prefix cache reuse across multi-image turns (`#1915`).
