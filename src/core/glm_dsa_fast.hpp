@@ -111,7 +111,7 @@ bool mv(GlmDsaFast* ext, const maya::kernels::glmf::MvJob* jobs, int n, cudaStre
 /// to moe_gate_up and still hands sh_out to moe_down.  apart = false (nothing launched) for a type the fused dot serves.
 /// ext may be null (glm5-next): the B10.7 types need no fallback; BF16 / F32 then fail (no scratch).
 bool shexp_down_apart(GlmDsaFast* ext, const WSlot& sh_down, const void* sh_hq, int n_ff_sh, int n_embd, float* sh_out,
-                      cudaStream_t s, bool& apart);
+                      cudaStream_t s, bool& apart, bool force_apart = false);
 
 /// B4.6: the mixer's state for this part (glm_dsa_mixer.cu; a refusing stub without CUDA).  Called once by
 /// Glm5Model::fast_dsa_arena after the arena and every layer are bound.

@@ -4004,7 +4004,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             S->h_bounds[nb++] = 0;
             for (int sl = 0; sl < P.n_main; ++sl) {
                 int cnt = 0;
-                if (P.st[(size_t) sl] == FastState::kResident && P.key[(size_t) sl] >= 0) {
+                if (P.st[(size_t) sl] == FastState::kResident && P.key[(size_t) sl] >= 0 &&
+                    Ly.u_type == Ly.gu_type) {   // (a mixed gate/up layer's experts prefill on the CPU lane)
                     const int e = P.key[(size_t) sl];
                     cnt = S->h_counts[e];
                     if (cnt > 0 && cnt <= light_rows && n_light < kLightMax) {

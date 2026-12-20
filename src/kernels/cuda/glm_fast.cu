@@ -5797,6 +5797,55 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     }
 }
 
+#if !defined(MAYA_USE_HIP)
+// a mixed gate/up layer (llama.cpp b12600+ quants: gate the requested type, up one precision step above): the same
+// arithmetic as moe_gate_up_kernel, the gate rows and the up rows each their own type and row size (up_off = the byte
+// offset of the up rows inside the blob).  No shared-expert blocks: the single kernel carries none.
+template<int TG, int TU>
+__global__ void __launch_bounds__(GU_WARPS * 32)
+moe_gate_up_mixed_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit, size_t up_off,
+                         const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+    if (d.skip != nullptr && *d.skip) return;
+    const int ei = blockIdx.y, chunk = blockIdx.x;
+    const unsigned long long ptr = d.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float sg[GU_ROWS], su[GU_ROWS];
+    __shared__ uint32_t s_tab_g[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1];
+    __shared__ uint32_t s_tab_u[TabWords<TU>::n > 0 ? TabWords<TU>::n : 1];
+    load_tab<TG>(s_tab_g);
+    load_tab<TU>(s_tab_u);
+    __syncthreads();
+    const size_t rbg = rbytes<TG>(n_embd), rbu = rbytes<TU>(n_embd);
+    const uint8_t* blob = (const uint8_t*) ptr;
+    constexpr int RPW = GU_ROWS / GU_WARPS;
+    const uint8_t* rows_g[RPW];
+    const uint8_t* rows_u[RPW];
+#pragma unroll
+    for (int j = 0; j < RPW; ++j) {
+        const int r = chunk * GU_ROWS + warp * RPW + j;
+        rows_g[j] = blob + (size_t) r * rbg;
+        rows_u[j] = blob + up_off + (size_t) r * rbu;
+    }
+    float gs[RPW], us[RPW];
+    rows_dot<TG, RPW>(rows_g, xq, n_embd, lane, s_tab_g, gs);
+    rows_dot<TU, RPW>(rows_u, xq, n_embd, lane, s_tab_u, us);
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < RPW; ++j) {
+            sg[warp * RPW + j] = gs[j];
+            su[warp * RPW + j] = us[j];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float g = fminf(sg[lane], limit);
+        const float u = fminf(fmaxf(su[lane], -limit), limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + (size_t) ei * (n_ff / 32) + chunk, lane);
+    }
+}
+#endif
+
 constexpr int DOWN_ROWS = 4;
 
 #if defined(MAYA_USE_HIP)
@@ -8619,6 +8668,38 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
             return;
     }
     launch_check("moe_gate_up");
+}
+
+void moe_gate_up_mixed(int gate_type, int up_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit,
+                       size_t up_off, const void* xq, void* hq, cudaStream_t s) {
+    MoeDev d = d_in;
+    d.skip = g_skip;
+#if defined(MAYA_USE_HIP)
+    (void) k; (void) n_embd; (void) n_ff; (void) limit; (void) up_off; (void) xq; (void) hq; (void) s;
+    std::fprintf(stderr, "glm_fast moe_gate_up_mixed: a mixed gate/up layer's decode is CUDA only (types %d/%d)\n",
+                 gate_type, up_type);
+    g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+#else
+    const dim3 grid((unsigned) (n_ff / GU_ROWS), (unsigned) k);
+    const auto* X = (const block_q8_1*) xq;
+    auto* H = (block_q8_1*) hq;
+    switch (gate_type * 100 + up_type) {
+#define GLMF_GUM(TG, TU)                                                                                           \
+    case TG * 100 + TU:                                                                                            \
+        moe_gate_up_mixed_kernel<TG, TU><<<grid, GU_WARPS * 32, 0, s>>>(d, k, n_embd, n_ff, limit, up_off, X, H);  \
+        break;
+        GLMF_GUM(12, 14)   // Q4_K_M: Q4_K gate, Q6_K up
+        GLMF_GUM(13, 14)   // Q5_K_M: Q5_K gate, Q6_K up
+        GLMF_GUM(16, 18)   // IQ2_XXS: IQ2_XXS gate, IQ3_XXS up
+        GLMF_GUM(17, 18)   // IQ2_XS: IQ2_XS gate, IQ3_XXS up
+#undef GLMF_GUM
+        default:
+            std::fprintf(stderr, "glm_fast moe_gate_up_mixed: types %d/%d unsupported\n", gate_type, up_type);
+            g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+    }
+    launch_check("moe_gate_up_mixed");
+#endif
 }
 
 #if defined(MAYA_USE_HIP)

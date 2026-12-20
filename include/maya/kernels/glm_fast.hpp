@@ -566,6 +566,12 @@ void moe_cpu_wait_rows(const CpuWaitRows& w, int n, int n_embd, cudaStream_t s);
 /// sh_out given) the shared expert's down rows over its h in sh_hq into sh_out, by extra blocks of the same launch.
 void moe_gate_up(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s);
+/// A mixed gate/up layer (gate_type != up_type): the routed gate/up rows of the planned experts, the clamped swiglu
+/// and the q8_1 of h - the arithmetic of moe_gate_up, the gate rows and the up rows each their own type and row size
+/// (up_off = the byte offset of the up rows inside the blob).  No shared expert's down (the caller runs it apart).
+/// CUDA only (HIP counts a launch error).  Pairs: Q4_K/Q6_K, Q5_K/Q6_K, IQ2_XXS/IQ3_XXS, IQ2_XS/IQ3_XXS.
+void moe_gate_up_mixed(int gate_type, int up_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit,
+                       size_t up_off, const void* xq, void* hq, cudaStream_t s);
 /// out[r] = (sum_i w_i * down_i(r) . h_i over the resident experts) [+ cpu_part[r]] + sh_out[r] (when given).
 /// down_off = the byte offset of the down rows inside an expert blob ([gate | up | down]).
 void moe_down(int d_type, const MoeDev& d, int k, int n_embd, int n_ff, size_t down_off, const void* hq,

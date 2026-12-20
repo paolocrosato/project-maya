@@ -120,9 +120,9 @@ bool mv(GlmDsaFast* ext, const gf::MvJob* jobs, int n, cudaStream_t s) {
 }
 
 bool shexp_down_apart(GlmDsaFast* ext, const WSlot& sh_down, const void* sh_hq, int n_ff_sh, int n_embd, float* sh_out,
-                      cudaStream_t s, bool& apart) {
+                      cudaStream_t s, bool& apart, bool force_apart) {
     apart = false;
-    if (sh_down.q == nullptr || shexp_fused_ok(sh_down.type)) return true;
+    if (sh_down.q == nullptr || (!force_apart && shexp_fused_ok(sh_down.type))) return true;
     gf::MvJob d = {sh_down.q, sh_hq, nullptr, sh_out, nullptr, 1.0f, sh_down.type, n_ff_sh, n_embd};
     if (!mv(ext, &d, 1, s)) return false;
     apart = true;

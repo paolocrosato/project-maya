@@ -5334,8 +5334,13 @@ bool Glm5Model::fast_warm(std::string& err) {
     for (int il = l0_; il < lt_; ++il) {
         if (!F->L[(size_t) il].moe) continue;
         auto& P = F->lp[(size_t) il];
-        // a mixed gate/up layer's experts are computed on the CPU lane: no VRAM slots for it
-        const int nv = F->L[(size_t) il].u_type != F->L[(size_t) il].gu_type
+        // a mixed gate/up layer's experts run on the CPU lane by default (MAYA_GLM_MIXED_GPU=1: in VRAM slots, their
+        // decode through moe_gate_up_mixed; prefill and verify windows are not mixed-aware)
+        static const bool mixed_gpu = [] {
+            const char* v = getenv("MAYA_GLM_MIXED_GPU");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const int nv = F->L[(size_t) il].u_type != F->L[(size_t) il].gu_type && !mixed_gpu
                            ? 0
                            : glmfast::warm_pool_slots(F->unified_memory, P.n, g.n_expert, gf::kSpares);
         for (int j = 0; j < nv; ++j) {
@@ -8027,13 +8032,19 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         if (F->prof_on) F->mark("moe_down");
     } else {
     // (the shared expert's down rides the gate/up launch: sh_out)
+    // a mixed gate/up layer's decode kernel carries no shared-expert blocks: the shared down runs apart
+    const bool mixed_gu = Ly.u_type != Ly.gu_type;
     bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
-    if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+    if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart, mixed_gu)) {
         err = "glm fast: shared expert down";
         return false;
     }
-    gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
-                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+    if (mixed_gu)
+        gf::moe_gate_up_mixed(Ly.gu_type, Ly.u_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, Ly.gu_bytes, io.xq,
+                              F->hq, s);
+    else
+        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
+                        sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
     if (F->prof_on) F->mark("moe_gate_up");
 #if defined(MAYA_USE_HIP)
     if (!maya::kernels::glm_hip_down::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
