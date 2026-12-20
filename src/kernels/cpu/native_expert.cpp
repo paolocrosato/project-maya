@@ -364,6 +364,43 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
                           float swiglu_limit) {
     const int n = (int) f.n_embd;
     const bool clamp = swiglu_limit != std::numeric_limits<float>::infinity();
+    if (f.mixed()) {
+        // a mixed gate/up layer: the gate rows their type and row size, the up rows theirs - the clamped swiglu above
+        // them (llama.cpp's b12600+ quants: gate the requested type, up one precision step higher)
+        if (r1 > r0) {
+            const int nr = r1 - r0;
+            thread_local std::vector<float> mbuf;
+            thread_local std::vector<float*> mg, mu;
+            mbuf.resize((size_t) 2 * nt * nr);
+            mg.resize((size_t) nt);
+            mu.resize((size_t) nt);
+            for (int t = 0; t < nt; ++t) {
+                mg[(size_t) t] = mbuf.data() + (size_t) t * nr;
+                mu[(size_t) t] = mbuf.data() + (size_t) (nt + t) * nr;
+            }
+            const auto part = [&](int type, const uint8_t* base, size_t row, float* const* out) {
+                if (const RowsFn fn = exact_rows_nt(type, nt)) {
+                    fn(type, base + (size_t) r0 * row, row, n, act, nt, out, 0, nr);
+                    return;
+                }
+                const ggml_vec_dot_t dot = traits(type)->vec_dot;
+                for (int r = 0; r < nr; ++r)
+                    for (int t = 0; t < nt; ++t) dot(n, &out[t][r], 0, base + (size_t) (r0 + r) * row, 0, act[t], 0, 1);
+            };
+            part(f.gu_type, gate_base, f.gu_row, mg.data());
+            part(f.u_type, up_base, f.u_row, mu.data());
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < nr; ++r) {
+                    float g = mg[(size_t) t][r], u = mu[(size_t) t][r];
+                    if (clamp) {
+                        g = std::fmin(g, swiglu_limit);
+                        u = std::fmin(std::fmax(u, -swiglu_limit), swiglu_limit);
+                    }
+                    ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
+                }
+        }
+        return;
+    }
     if (r1 > r0) {
         if (const RowsFn fn = exact_rows_nt(f.gu_type, nt)) {
             // every gate row of the range for all tokens (each row decoded once per group of tokens), then every up
