@@ -4393,11 +4393,20 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
     const maya::TensorInfo* tg = find(P + "ffn_gate_exps.weight", sg);
     const maya::TensorInfo* tu = find(P + "ffn_up_exps.weight", su);
     const maya::TensorInfo* td = find(P + "ffn_down_exps.weight", sd);
-    if (tg == nullptr || tu == nullptr || td == nullptr || tg->type != tu->type) {
-        err = "mtp: the draft block's routed experts are missing or mixed";
+    if (tg == nullptr || tu == nullptr || td == nullptr) {
+        err = "mtp: the draft block's routed experts are missing";
         return false;
     }
-    if (!maya::kernels::cpu::native_fmt((int) tg->type, (int) td->type, g_.n_embd, g_.n_ff_exp, nl.fmt, err)) return false;
+    if (tg->type != tu->type) {
+        // a mixed gate/up draft block (llama.cpp b12600+ quants): the draft decode path does not compute mixed
+        // layers yet, so the NextN block stays unloaded (mtp_il_ = -1: drafting off) rather than refusing the model
+        std::fprintf(stderr, "glm mtp: blk.%d's routed experts are mixed (gate %s, up %s) - MTP drafting off, "
+                             "the token path runs\n", il, ggml_type_name((ggml_type) tg->type),
+                     ggml_type_name((ggml_type) tu->type));
+        return true;
+    }
+    if (!maya::kernels::cpu::native_fmt_mixed((int) tg->type, (int) tu->type, (int) td->type, g_.n_embd,
+                                              g_.n_ff_exp, nl.fmt, err)) return false;
     nl.gate_shard = sg;
     nl.up_shard = su;
     nl.down_shard = sd;
