@@ -290,15 +290,19 @@ void Glm5Model::fast_bind_dsa(int il, std::string& missing) {
             missing += P + "native experts ";
         } else {
             Ly.gu_type = nl.fmt.gu_type;
+            Ly.u_type = nl.fmt.u_type;
             Ly.d_type = nl.fmt.d_type;
             Ly.gu_bytes = (size_t) nl.fmt.gu_row * (size_t) g.n_ff_exp;
+            Ly.up_bytes = (size_t) nl.fmt.u_row * (size_t) g.n_ff_exp;
             Ly.dn_bytes = (size_t) nl.fmt.d_row * (size_t) g.n_embd;
-            Ly.down_off = 2 * Ly.gu_bytes;
-            Ly.blob = 2 * Ly.gu_bytes + Ly.dn_bytes;
-            if (!gf::moe_supported(Ly.gu_type) || !gf::moe_supported(Ly.d_type) ||
+            Ly.down_off = Ly.gu_bytes + Ly.up_bytes;
+            Ly.blob = Ly.down_off + Ly.dn_bytes;
+            if (!gf::moe_supported(Ly.gu_type) || !gf::moe_supported(Ly.u_type) || !gf::moe_supported(Ly.d_type) ||
                 gf::row_bytes(Ly.gu_type, g.n_embd) != nl.fmt.gu_row ||
+                gf::row_bytes(Ly.u_type, g.n_embd) != nl.fmt.u_row ||
                 gf::row_bytes(Ly.d_type, g.n_ff_exp) != nl.fmt.d_row)
-                missing += P + "expert types " + std::to_string(Ly.gu_type) + "/" + std::to_string(Ly.d_type) + " ";
+                missing += P + "expert types " + std::to_string(Ly.gu_type) + "/" + std::to_string(Ly.u_type) + "/" +
+                           std::to_string(Ly.d_type) + " ";
         }
     } else {
         Ly.ffn_gate = mvw("ffn_gate.weight", E, g.n_ff_dense);

@@ -535,16 +535,21 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
 // A layer's VRAM slot stride: the expert blob ([gate | up | down]) rounded up so that both matrices' block sizes and
 // 16 bytes divide it - llama.cpp's MMQ addresses expert e of a pool partition as base + e * stride in WHOLE blocks,
 // so the prompt path multiplies the resident experts where they lie.
-inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
+inline size_t expert_stride(size_t blob, int gu_type, int u_type, int d_type) {
     // an EXL3 blob: every piece is a multiple of 256 bytes, no ggml blocks to keep whole (the prompt path does not
     // multiply these with MMQ)
     if (gu_type == maya::kernels::exl3::kTypeEXL3 || d_type == maya::kernels::exl3::kTypeEXL3)
         return (blob + 255) / 256 * 256;
     size_t a = 16;
-    const size_t b1 = ggml_type_size((ggml_type) gu_type), b2 = ggml_type_size((ggml_type) d_type);
+    const size_t b1 = ggml_type_size((ggml_type) gu_type), bu = ggml_type_size((ggml_type) u_type),
+                 b2 = ggml_type_size((ggml_type) d_type);
     if (b1 > 0) a = std::lcm(a, b1);
+    if (bu > 0) a = std::lcm(a, bu);
     if (b2 > 0) a = std::lcm(a, b2);
     return (blob + a - 1) / a * a;
+}
+inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
+    return expert_stride(blob, gu_type, gu_type, d_type);
 }
 
 // Linux with ZFS: what its ARC holds above its floor (c_min). The ARC gives that memory back under pressure, as the
@@ -726,8 +731,8 @@ struct Glm5Model::FastState {
         const float* router_bias = nullptr;
         WSlot sh_gate, sh_up, sh_down;
         WSlot ffn_gate, ffn_up, ffn_down;
-        int gu_type = 0, d_type = 0;
-        size_t blob = 0, down_off = 0, gu_bytes = 0, dn_bytes = 0;
+        int gu_type = 0, u_type = 0, d_type = 0;
+        size_t blob = 0, down_off = 0, gu_bytes = 0, up_bytes = 0, dn_bytes = 0;
         // the FFN width this instance computes (the routed experts', the shared expert's per expert, the dense FFN's):
         // the model's own, or a tensor-parallel member's slice [f0, f0 + ff) - then the blob above is the slice's and
         // src_gu / src_dn / src_d_row are the whole expert's in the shards (the reads take those, glm_tp.cu compacts)

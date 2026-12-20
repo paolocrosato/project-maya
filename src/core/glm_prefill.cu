@@ -1379,7 +1379,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
                                (d_mmq ? "" : std::string(" down ") + ggml_type_name((ggml_type) Ly.d_type)) + ", ";
                 }
             }
-            gstride = std::max(gstride, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type));
+            gstride = std::max(gstride, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type));
         } else {
             has_dense = true;
             deq_ok(Ly.ffn_gate, "ffn_gate", il);
@@ -1457,8 +1457,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
         const auto& Ly = F->L[(size_t) il];
         if (!Ly.moe) continue;
         blob_sum += Ly.blob;
-        stride_sum += glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type);
-        stride_max = std::max(stride_max, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type));
+        stride_sum += glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type);
+        stride_max = std::max(stride_max, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type));
     }
     const int64_t keep = Glm5Model::pool_keep(g.n_exp_used);
     if (getenv("MAYA_GLM_PREFILL_KEEP") != nullptr)
@@ -5078,7 +5078,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     return kc::kq_avx512_ok() && (v == nullptr || std::atoi(v) != 0);
                 }();
                 const auto kq_use = [&](int type, int act_type, int cnt) {
-                    return kq_on && kc::kq_type_ok(type) && act_type == 15 /* Q8_K */ && cnt >= (type == 11 ? 8 : 12);
+                    return kq_on && !nf.mixed() && kc::kq_type_ok(type) && act_type == 15 /* Q8_K */ &&
+                           cnt >= (type == 11 ? 8 : 12);
                 };
                 std::vector<size_t> off_a((size_t) ncx, SIZE_MAX), off_h((size_t) ncx, SIZE_MAX);
                 size_t pack_a = 0, pack_h = 0;

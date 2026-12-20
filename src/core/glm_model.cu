@@ -1694,10 +1694,13 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         while (std::getline(ne, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
-            long long il = -1, gu = 0, dt = 0, off = 0, b = 0;
+            long long il = -1, dt = 0, off = 0, b = 0;
+            std::string gu;
             if (!(ss >> il >> gu >> dt >> off >> b) || il < 0 || il >= L) continue;
+            int gt = -1, ut = -1;
+            if (!maya::kernels::cpu::parse_expert_types(gu, gt, ut)) continue;
             blob[(size_t) il] = (double) b;
-            stride[(size_t) il] = (double) glmfast::expert_stride((size_t) b, (int) gu, (int) dt);
+            stride[(size_t) il] = (double) glmfast::expert_stride((size_t) b, gt, ut, (int) dt);
         }
         for (const auto& kv : xtab.layers)
             if (kv.first >= 0 && kv.first < L) {
@@ -1731,7 +1734,7 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         if ((g.nextn > 0 || extra) && findm(P + "nextn.eh_proj.weight") != nullptr && tg && tu && td &&
             mtp_dense_vram(findm, L, b, e2, g.arch)) {
             blob[(size_t) L] = (tensor_bytes(tg) + tensor_bytes(tu) + tensor_bytes(td)) / g.n_expert;
-            stride[(size_t) L] = (double) glmfast::expert_stride((size_t) blob[(size_t) L], (int) tg->type, (int) td->type);
+            stride[(size_t) L] = (double) glmfast::expert_stride((size_t) blob[(size_t) L], (int) tg->type, (int) tu->type, (int) td->type);
             mtp_dense = (double) b;
             mtp = true;
         } else if (g.nextn > 0 && xtab.mats.count(P + "nextn.eh_proj.weight") && xtab.layers.count(L)) {
@@ -3378,6 +3381,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                 NativeLayer nl;
                 nl.layer = il;
                 nl.fmt.gu_type = nl.fmt.d_type = x3::kTypeEXL3;
+                nl.fmt.u_type = x3::kTypeEXL3;
                 nl.x_cb = X.cb;
                 for (int r = 0; r < 3; ++r) {
                     nl.x_k2[r] = X.k2[r];
@@ -4354,6 +4358,7 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
             return false;
         }
         nl.fmt.gu_type = nl.fmt.d_type = maya::kernels::exl3::kTypeEXL3;
+        nl.fmt.u_type = maya::kernels::exl3::kTypeEXL3;
         nl.x_cb = X.cb;
         for (int r = 0; r < 3; ++r) {
             nl.x_k2[r] = X.k2[r];
