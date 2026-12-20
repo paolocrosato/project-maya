@@ -18,10 +18,13 @@ CPU only: no model file, no GPU.
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+TOOLS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
 
 import iq_pack  # noqa: E402
 
@@ -136,6 +139,58 @@ class IndexShape(unittest.TestCase):
                 for i2 in range(ne2):
                     self.assertEqual(ggml[i0 + ne0 * i1 + ne0 * ne1 * i2], raw[i0, i1, i2])
                     self.assertEqual(ggml[(i0 + ne0 * i1) + rows * i2], raw[i0, i1, i2])
+
+class MixedPack(unittest.TestCase):
+    """The packer accepts a glm5-next GGUF whose gate and up experts are of different types: it writes the
+    "gate:up" mixed notation into native_experts.txt (the same column qwen4exp already uses for its mixed layer)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        try:
+            from _paths import add_gguf_py
+            add_gguf_py()
+        except SystemExit as e:
+            raise unittest.SkipTest(str(e))
+        cls.os = os
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = pathlib.Path(cls.tmp.name)
+        cls.fixtures = {}
+        for mode in ("iq", "k"):
+            p = cls.dir / f"mixed-{mode}.gguf"
+            subprocess.run([sys.executable, str(TOOLS / "glm_synth_gguf.py"), "--mixed-gu", mode, "--vocab",
+                            "--out", str(p)], check=True, capture_output=True, text=True)
+            cls.fixtures[mode] = p
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _pack(self, mode):
+        out = self.dir / f"pack-{mode}"
+        r = subprocess.run([sys.executable, str(TOOLS / "iq_pack.py"), "--gguf", str(self.fixtures[mode]),
+                            "--out", str(out), "--skip-experts", "--compat-bf16"],
+                           capture_output=True, text=True, env=self.os.environ)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return out / "native_experts.txt"
+
+    def test_iq_mixed_rows(self):
+        lines = [l for l in self._pack("iq").read_text().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(lines), 2, lines)   # layers 3 and 4 are the MoE layers
+        for l in lines:
+            f = l.split()
+            self.assertEqual(f[1], "16:18", f"gate:up should be IQ2_XXS:IQ3_XXS: {l}")
+            self.assertEqual(f[2], "18", f"down should be IQ3_XXS: {l}")
+
+    def test_k_mixed_rows(self):
+        lines = [l for l in self._pack("k").read_text().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(lines), 2, lines)
+        for l in lines:
+            f = l.split()
+            self.assertEqual(f[1], "12:14", f"gate:up should be Q4_K:Q6_K: {l}")
+            self.assertEqual(f[2], "14", f"down should be Q6_K: {l}")
+
 
 class ArchitectureCheck(unittest.TestCase):
     def test_known_architectures(self):
