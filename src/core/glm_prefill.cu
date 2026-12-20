@@ -477,7 +477,7 @@ struct MoeBufs {
 #if defined(MAYA_HIP_PREFILL_FUSED)
     int* tiles;
 #endif
-    uint8_t *Xq, *Hq;
+    uint8_t *Xq, *Xq2, *Hq;   // Xq2: the up rows' type's q8_1 layout (a mixed gate/up layer)
 };
 MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
     MoeBufs b{};
@@ -513,6 +513,9 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
         h_bytes = std::max(h_bytes, (size_t) W * (size_t) g.n_ff_exp * 2);
     }
     b.Xq = c.take<uint8_t>(x_bytes);
+    // a mixed gate/up layer's second product has its own type: MMQ's q8_1 block ds layout follows the weight type
+    // (mmq_get_q8_1_ds_layout: Q3_K D4, Q4_K/Q5_K DS4, Q6_K D4 ...), so its activations are quantized again
+    b.Xq2 = c.take<uint8_t>(x_bytes);
     b.Hq = c.take<uint8_t>(h_bytes);
     // each set's gate/up rows live in its own OUTP rows until the down product, the swiglu over their gate halves
     b.OUTP = c.take<float>(W * g.n_embd);
@@ -4700,11 +4703,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         gu.ld_dst = 2 * nff;
                         if (gu_mixed) {
                             // the up rows are their own type at their own offset: a second product into the same row's
-                            // second n_ff floats, then the same clamped swiglu (as run_glu's write-back)
+                            // second n_ff floats, then the same clamped swiglu (as run_glu's write-back).  Its
+                            // activations are quantized for its type: MMQ's q8_1 block ds layout follows the weight
+                            // type (Q3_K D4, Q4_K/Q5_K DS4, Q6_K D4), and one type's layout is the other's garbage
                             S->mq->run(gu, s);
+                            mmq::quantize(S->x, M.row_tok + r0 + a, M.Xq2, Ly.u_type, E, E, nrows, s);
+                            glmpf::mmq_clamp(g.arch == GlmArch::GlmDsa, M.Xq2, nrows, E, Ly.u_type, s);
                             mmq::Product uu = gu;
                             uu.w = wbase + (size_t) i0 * stride + Ly.gu_bytes;
                             uu.type = Ly.u_type;
+                            uu.xq = (const uint8_t*) M.Xq2 - (size_t) a * qblk;
                             uu.dst = GU - (size_t) a * (2 * nff) + nff;
                             S->mq->run(uu, s);
                             gb::swiglu_rows(GU, GU, nrows, nff, g.swiglu_exp, s, 2 * nff);
