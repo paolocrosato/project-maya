@@ -145,5 +145,75 @@ class ArchitectureCheck(unittest.TestCase):
         self.assertEqual(len(iq_pack.ARCHITECTURES), 4)   # + glm-dsa (glm-dsa B1.6)
 
 
+class MixedGuFixture(unittest.TestCase):
+    """The synthetic glm5-next fixture with gate and up experts of DIFFERENT ggml types (llama.cpp b12600+):
+    the gate keeps the requested type and up/down sit one precision step above (Q4_K_M: Q4_K + Q6_K + Q6_K;
+    IQ2_XXS: IQ2_XXS + IQ3_XXS + IQ3_XXS)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        import tempfile
+        from gguf_reader import GGUFFile
+        cls.tmp = tempfile.TemporaryDirectory()
+        out = pathlib.Path(cls.tmp.name)
+        cls.paths = {}
+        for mode in ("iq", "k"):
+            p = out / f"glm5-synth-mixed-{mode}.gguf"
+            subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent / "glm_synth_gguf.py"),
+                            "--mixed-gu", mode, "--out", str(p)], check=True, capture_output=True, text=True)
+            cls.paths[mode] = p
+        cls.gguf = GGUFFile
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _expert_types(self, mode):
+        g = self.gguf(self.paths[mode])
+        out = {}
+        for t in g.tensors:
+            if t.name.endswith("_exps.weight"):
+                parts = t.name.split(".")
+                layer = int(parts[1])
+                role = parts[2].replace("ffn_", "").replace("_exps", "")
+                out.setdefault(layer, {})[role] = t.type_id
+        return out
+
+    def test_iq_mode_types(self):
+        exp = self._expert_types("iq")
+        self.assertTrue(exp, "no expert tensors in the mixed fixture")
+        for layer, roles in exp.items():
+            self.assertEqual(roles["gate"], 16, f"layer {layer} gate should be IQ2_XXS (16)")
+            self.assertEqual(roles["up"], 18, f"layer {layer} up should be IQ3_XXS (18)")
+            self.assertEqual(roles["down"], 18, f"layer {layer} down should be IQ3_XXS (18)")
+            self.assertNotEqual(roles["gate"], roles["up"], f"layer {layer}: gate and up must differ")
+
+    def test_k_mode_types(self):
+        exp = self._expert_types("k")
+        self.assertTrue(exp, "no expert tensors in the mixed fixture")
+        for layer, roles in exp.items():
+            self.assertEqual(roles["gate"], 12, f"layer {layer} gate should be Q4_K (12)")
+            self.assertEqual(roles["up"], 14, f"layer {layer} up should be Q6_K (14)")
+            self.assertEqual(roles["down"], 14, f"layer {layer} down should be Q6_K (14)")
+
+    def test_non_expert_tensors_stay_f32(self):
+        g = self.gguf(self.paths["iq"])
+        for t in g.tensors:
+            if not t.name.endswith("_exps.weight"):
+                self.assertEqual(t.type_id, 0, f"{t.name} should stay F32")
+
+    def test_expert_shapes_match_real_layout(self):
+        g = self.gguf(self.paths["iq"])
+        md = g.metadata
+        n_embd = md["glm5-next.embedding_length"]
+        n_ff = md["glm5-next.expert_feed_forward_length"][0]
+        n_exp = md["glm5-next.expert_count"]
+        for t in g.tensors:
+            if t.name.endswith("_exps.weight"):
+                want = [n_embd, n_ff, n_exp] if "ffn_down_exps" not in t.name else [n_ff, n_embd, n_exp]
+                self.assertEqual(t.shape, want, t.name)
+
+
 if __name__ == "__main__":
     unittest.main()

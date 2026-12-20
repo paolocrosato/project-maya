@@ -31,6 +31,46 @@ GGML_F32 = 0
 
 ALIGN = 32
 
+# One quantized tensor of the fixture: GGUF type id, GGUF dims (ne0 fastest) and the raw block bytes.
+class RawTensor:
+    def __init__(self, type_id: int, dims: tuple[int, ...], data: np.ndarray):
+        self.type_id = type_id
+        self.dims = list(dims)
+        self.data = np.ascontiguousarray(data, dtype=np.uint8).reshape(-1)
+
+
+# Constructed valid blocks for the quantized routed experts (random bytes with finite positive fp16
+# super-scales, as tools/iq_fixture.py does): (type id, block elems, block bytes, scale off, dmin off, lo, hi).
+_QGEOM = {
+    "IQ2_XXS": (16, 256, 66, 0, None, 2e-3, 6e-3),
+    "IQ3_XXS": (18, 256, 98, 0, None, 2e-3, 6e-3),
+    "Q4_K":    (12, 256, 144, 0, 2, 1e-4, 4e-4),
+    "Q6_K":    (14, 256, 210, 208, None, 2e-4, 6e-4),
+}
+
+
+def _constructed_blocks(rng: np.random.Generator, qtype: str, n_blocks: int) -> np.ndarray:
+    _, _, bsz, d_off, m_off, lo, hi = _QGEOM[qtype]
+    b = rng.integers(0, 256, size=(n_blocks, bsz), dtype=np.uint8)
+    for off in (d_off, m_off):
+        if off is None:
+            continue
+        d = rng.uniform(lo, hi, size=n_blocks).astype(np.float16)
+        b[:, off:off + 2] = d.view(np.uint8).reshape(n_blocks, 2)
+    if qtype == "Q6_K":   # int8 sub-scales: keep them away from -128
+        sc = b[:, 192:208].view(np.int8)
+        np.clip(sc, -127, 127, out=sc)
+    return b
+
+
+def _raw_expert(rng: np.random.Generator, qtype: str, rows: int, cols: int, n_expert: int) -> RawTensor:
+    """A routed-expert tensor ({cols, rows, n_expert} in GGUF order) in qtype's blocks."""
+    tid, blk, _, *_ = _QGEOM[qtype]
+    if cols % blk:
+        raise SystemExit(f"glm_synth_gguf: {qtype} needs a row width that is a multiple of {blk}, not {cols}")
+    blocks = n_expert * rows * (cols // blk)
+    return RawTensor(tid, (cols, rows, n_expert), _constructed_blocks(rng, qtype, blocks))
+
 
 def _s(text: str) -> bytes:
     b = text.encode("utf-8")
@@ -58,12 +98,17 @@ def write_gguf(path: Path, metadata: list[tuple[str, bytes]], tensors: list[tupl
     kvs = b"".join(_s(k) + v for k, v in metadata)
     infos, blobs, offset = b"", [], 0
     for name, arr in tensors:
-        arr = np.ascontiguousarray(arr, dtype="<f4")
-        dims = list(reversed(arr.shape))                 # ne0 varies fastest
+        if isinstance(arr, RawTensor):
+            dims, type_id = arr.dims, arr.type_id
+            blob = arr.data.tobytes()
+        else:
+            arr = np.ascontiguousarray(arr, dtype="<f4")
+            dims = list(reversed(arr.shape))             # ne0 varies fastest
+            type_id = GGML_F32
+            blob = arr.tobytes()
         infos += _s(name) + struct.pack("<I", len(dims))
         infos += b"".join(struct.pack("<Q", d) for d in dims)
-        infos += struct.pack("<I", GGML_F32) + struct.pack("<Q", offset)
-        blob = arr.tobytes()
+        infos += struct.pack("<I", type_id) + struct.pack("<Q", offset)
         blobs.append(blob)
         offset += len(blob)
         offset = (offset + ALIGN - 1) // ALIGN * ALIGN   # tensors start aligned, like gguf.cpp
@@ -106,6 +151,10 @@ BIG = dict(n_embd=256, n_vocab=512, n_layers=45, n_head=8, kda_head_dim=32, d_co
 WIDE = dict(SMALL, n_head=16, idx_heads=16, idx_dim=64, idx_topk=128)
 # and with GLM-5.3-Flash's 512-wide latent: ggml_sparse_mla's D=512 kernel (third_party/ggml/metal-sparse-mla.patch)
 WIDE512 = dict(WIDE, kv_lora=512)
+# a small geometry whose row widths (n_embd, n_ff_exp = 256) are whole IQ/K blocks, so the routed experts can be
+# written in quantized types: 3 dense lead layers + 2 MoE layers (3 = nope-MLA DSA, 4 = KDA), 8 experts of top 3
+MIXED = dict(BIG, n_layers=5, n_vocab=256, n_head_kv=[1 if il % 4 == 3 else 0 for il in range(5)],
+             n_expert=8, n_exp_used=3, ctx=256, idx_topk=64, kpool=2)
 
 
 def build(seed: int, vocab: bool = False) -> tuple[list[tuple[str, bytes]], list[tuple[str, np.ndarray]]]:
@@ -116,7 +165,18 @@ def build_big(seed: int = 777, vocab: bool = False) -> tuple[list[tuple[str, byt
     return _build(BIG, seed, vocab)
 
 
-def _build(g: dict, seed: int, vocab: bool) -> tuple[list[tuple[str, bytes]], list[tuple[str, np.ndarray]]]:
+# gate/up/down types of the mixed fixture: llama.cpp b12600's MoE recipe (gate keeps the requested type, up and
+# down one step above).  "iq" = the IQ2_XXS quant as bartowski ships it; "k" = Q4_K_M.
+MIXED_TYPES = {"iq": ("IQ2_XXS", "IQ3_XXS", "IQ3_XXS"), "k": ("Q4_K", "Q6_K", "Q6_K")}
+
+
+def build_mixed(seed: int = 1234, vocab: bool = False, mode: str = "iq"):
+    """The MIXED geometry with mixed gate/up routed experts (see MIXED_TYPES)."""
+    return _build(MIXED, seed, vocab, mixed_gu=mode)
+
+
+def _build(g: dict, seed: int, vocab: bool, mixed_gu: str | None = None):
+    """mixed_gu: None (F32 experts, every fixture before this one) or a key of MIXED_TYPES."""
     n_embd, n_vocab, n_layers = g["n_embd"], g["n_vocab"], g["n_layers"]
     n_head, kda_head_dim, d_conv = g["n_head"], g["kda_head_dim"], g["d_conv"]
     d_inner = n_head * kda_head_dim
@@ -267,16 +327,29 @@ def _build(g: dict, seed: int, vocab: bool) -> tuple[list[tuple[str, bytes]], li
                 (p + "ffn_up.weight", w(n_ff_dense, n_embd, scale=hot)),
             ]
         else:                                             # MoE + shared expert
-            ts += [
-                (p + "ffn_gate_inp.weight", w(n_expert, n_embd)),
-                (p + "exp_probs_b.bias", rng.standard_normal(n_expert).astype(np.float32) * 0.1),
-                (p + "ffn_gate_exps.weight", w(n_expert, n_ff_exp, n_embd, scale=hot)),
-                (p + "ffn_down_exps.weight", w(n_expert, n_embd, n_ff_exp)),
-                (p + "ffn_up_exps.weight", w(n_expert, n_ff_exp, n_embd, scale=hot)),
-                (p + "ffn_gate_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
-                (p + "ffn_down_shexp.weight", w(n_embd, n_ff_exp * n_shared)),
-                (p + "ffn_up_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
-            ]
+            if mixed_gu:
+                gate_t, up_t, down_t = MIXED_TYPES[mixed_gu]
+                ts += [
+                    (p + "ffn_gate_inp.weight", w(n_expert, n_embd)),
+                    (p + "exp_probs_b.bias", rng.standard_normal(n_expert).astype(np.float32) * 0.1),
+                    (p + "ffn_gate_exps.weight", _raw_expert(rng, gate_t, n_ff_exp, n_embd, n_expert)),
+                    (p + "ffn_down_exps.weight", _raw_expert(rng, down_t, n_embd, n_ff_exp, n_expert)),
+                    (p + "ffn_up_exps.weight", _raw_expert(rng, up_t, n_ff_exp, n_embd, n_expert)),
+                    (p + "ffn_gate_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
+                    (p + "ffn_down_shexp.weight", w(n_embd, n_ff_exp * n_shared)),
+                    (p + "ffn_up_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
+                ]
+            else:
+                ts += [
+                    (p + "ffn_gate_inp.weight", w(n_expert, n_embd)),
+                    (p + "exp_probs_b.bias", rng.standard_normal(n_expert).astype(np.float32) * 0.1),
+                    (p + "ffn_gate_exps.weight", w(n_expert, n_ff_exp, n_embd, scale=hot)),
+                    (p + "ffn_down_exps.weight", w(n_expert, n_embd, n_ff_exp)),
+                    (p + "ffn_up_exps.weight", w(n_expert, n_ff_exp, n_embd, scale=hot)),
+                    (p + "ffn_gate_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
+                    (p + "ffn_down_shexp.weight", w(n_embd, n_ff_exp * n_shared)),
+                    (p + "ffn_up_shexp.weight", w(n_ff_exp * n_shared, n_embd, scale=hot)),
+                ]
     return md, ts
 
 
@@ -322,6 +395,22 @@ def selftest_big(path: Path) -> None:
     print(f"selftest ok: {len(gf.tensors)} tensors, {path.stat().st_size / 1e6:.2f} MB (big)")
 
 
+def selftest_mixed(path: Path, mode: str) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gguf_reader import GGUFFile
+    gf = GGUFFile(path)
+    by = {t.name: t for t in gf.tensors}
+    want = {"iq": ("IQ2_XXS", "IQ3_XXS", "IQ3_XXS"), "k": ("Q4_K", "Q6_K", "Q6_K")}[mode]
+    roles = ("gate", "up", "down")
+    moe = [il for il in range(MIXED["n_layers"]) if il >= MIXED["dense_lead"]]
+    for il in moe:
+        for role, ty in zip(roles, want):
+            t = by[f"blk.{il}.ffn_{role}_exps.weight"]
+            assert t.type_name == ty, f"blk.{il}.{role}: {t.type_name}, expected {ty}"
+    assert by[f"blk.{moe[0]}.ffn_gate_exps.weight"].type_name != by[f"blk.{moe[0]}.ffn_up_exps.weight"].type_name
+    print(f"selftest mixed ok ({mode}): {len(gf.tensors)} tensors, {path.stat().st_size / 1e6:.2f} MB")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="write a tiny synthetic glm5-next GGUF")
     ap.add_argument("--out", default="glm5-synth.gguf")
@@ -331,11 +420,19 @@ def main() -> int:
                          "(byte-different from the default; the fixture stays vocab-less)")
     ap.add_argument("--big", action="store_true",
                     help="the 45-layer real-cadence geometry (BIG) instead of the 6-layer fixture")
+    ap.add_argument("--mixed-gu", choices=tuple(MIXED_TYPES), default=None,
+                    help="the MIXED geometry with mixed gate/up routed experts (iq: IQ2_XXS/IQ3_XXS, k: Q4_K/Q6_K)")
     args = ap.parse_args()
-    md, ts = build_big(args.seed, vocab=args.vocab) if args.big else build(args.seed, vocab=args.vocab)
+    if args.mixed_gu:
+        md, ts = build_mixed(args.seed, vocab=args.vocab, mode=args.mixed_gu)
+    else:
+        md, ts = build_big(args.seed, vocab=args.vocab) if args.big else build(args.seed, vocab=args.vocab)
     out = Path(args.out)
     write_gguf(out, md, ts)
-    (selftest_big if args.big else selftest)(out)
+    if args.mixed_gu:
+        selftest_mixed(out, args.mixed_gu)
+    else:
+        (selftest_big if args.big else selftest)(out)
     return 0
 
 
