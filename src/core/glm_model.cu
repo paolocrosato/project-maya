@@ -285,6 +285,16 @@ static const char* const kMtpF32[] = {"attn_norm.weight", "ffn_norm.weight", "at
                                       "indexer_compressor_ape.weight", "exp_probs_b.bias", "nextn.enorm.weight",
                                       "nextn.hnorm.weight", "nextn.shared_head_norm.weight"};
 
+// the types native MMVQ keeps as stored (the raw list): a raw-named tensor a quant stores BF16 or F32 (the quants
+// differ) takes the b16 / f32 path instead
+static bool mtp_raw_type_ok(int t) {
+    switch (t) {
+        case 2: case 6: case 8: case 11: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 20:
+        case 21: case 22: case 23: case 29: case 42: return true;
+        default: return false;
+    }
+}
+
 // ... and the VRAM they take
 static bool mtp_dense_vram(const std::function<const maya::TensorInfo*(const std::string&)>& find, int il,
                            uint64_t& bytes, std::string& err,
@@ -297,8 +307,15 @@ static bool mtp_dense_vram(const std::function<const maya::TensorInfo*(const std
     for (const auto& n : kRaw) {
         const maya::TensorInfo* t = find(P + n);
         if (t == nullptr) { err = "mtp: " + P + n + " missing"; return false; }
-        bytes += (maya::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]) + 255u) &
-                 ~(uint64_t) 255u;
+        const ggml_type ty = (ggml_type) t->type;
+        if (ty == GGML_TYPE_F32) {
+            bytes += ((uint64_t) t->elements() * 4 + 255u) & ~(uint64_t) 255u;
+        } else if (ty == GGML_TYPE_BF16 || !mtp_raw_type_ok((int) ty)) {
+            bytes += ((uint64_t) t->elements() * 2 + 255u) & ~(uint64_t) 255u;
+        } else {
+            bytes += (maya::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]) + 255u) &
+                     ~(uint64_t) 255u;
+        }
     }
     for (const auto& n : kB16) {
         const maya::TensorInfo* t = find(P + n);
@@ -4233,6 +4250,19 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
     std::vector<std::string> raw_names(std::begin(kMtpRaw), std::end(kMtpRaw)),
         b16_names(std::begin(kMtpB16), std::end(kMtpB16)), f32_names(std::begin(kMtpF32), std::end(kMtpF32));
     glm_mtp_lists(g_.arch, raw_names, b16_names, f32_names);   // glm-dsa B1.8: glm-dsa's own lists
+    if (!exl3_) {
+        // a raw-named tensor the quant stores BF16 or F32 (the quants differ): the b16 / f32 path, as mtp_dense_vram
+        std::vector<std::string> r2;
+        for (const auto& n : raw_names) {
+            const maya::TensorInfo* t = find(P + n, si);
+            if (t == nullptr) { r2.push_back(n); continue; }
+            const int ty = (int) t->type;
+            if (ty == 0) f32_names.push_back(n);
+            else if (ty == 30 || !mtp_raw_type_ok(ty)) b16_names.push_back(n);
+            else r2.push_back(n);
+        }
+        raw_names.swap(r2);
+    }
     uint64_t bytes = 0;
     if (exl3_) {
         for (const auto& n : raw_names) {
@@ -4397,12 +4427,12 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
         err = "mtp: the draft block's routed experts are missing";
         return false;
     }
-    if (tg->type != tu->type) {
-        // a mixed gate/up draft block (llama.cpp b12600+ quants): the draft decode path does not compute mixed
-        // layers yet, so the NextN block stays unloaded (mtp_il_ = -1: drafting off) rather than refusing the model
-        std::fprintf(stderr, "glm mtp: blk.%d's routed experts are mixed (gate %s, up %s) - MTP drafting off, "
-                             "the token path runs\n", il, ggml_type_name((ggml_type) tg->type),
-                     ggml_type_name((ggml_type) tu->type));
+    if (tg->type != tu->type && !maya::kernels::glmf::moe_mixed_supported((int) tg->type, (int) tu->type)) {
+        // a mixed gate/up draft block without a mixed kernel for its pair: the NextN block stays unloaded
+        // (mtp_il_ = -1: drafting off) rather than refusing the model
+        std::fprintf(stderr, "glm mtp: blk.%d's routed experts are mixed (gate %s, up %s) with no mixed kernel for "
+                             "the pair - MTP drafting off, the token path runs\n", il,
+                     ggml_type_name((ggml_type) tg->type), ggml_type_name((ggml_type) tu->type));
         return true;
     }
     if (!maya::kernels::cpu::native_fmt_mixed((int) tg->type, (int) tu->type, (int) td->type, g_.n_embd,

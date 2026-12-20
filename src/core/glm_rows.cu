@@ -810,9 +810,11 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         mw.out = S->ffn;
         mw.out_stride = (size_t) E;
         mw.down_off = Ly.down_off;
+        mw.u_type = Ly.u_type;
+        mw.up_off = Ly.gu_bytes;
         if (!gf::moe_win_experts(Ly.gu_type, Ly.d_type, mw, s, rows_small_on())) {
             err = "glm rows: the grouped experts (types " + std::to_string(Ly.gu_type) + " / " +
-                  std::to_string(Ly.d_type) + ")";
+                  std::to_string(Ly.u_type) + " / " + std::to_string(Ly.d_type) + ")";
             return false;
         }
     }

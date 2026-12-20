@@ -79,6 +79,9 @@ void set_skip(const int* flag);
 void skip_gate(const volatile int* host_from, int t, int* flag, cudaStream_t s);
 /// Whether moe_gate_up() / moe_down() serve routed experts of this type.
 bool moe_supported(int type);
+/// A mixed gate/up (gate_type, up_type) pair the decode and verify-window kernels have (moe_gate_up_mixed,
+/// moe_win_experts).  A mixed layer whose pair is absent is refused at load rather than failing at a launch.
+bool moe_mixed_supported(int gate_type, int up_type);
 /// Kernel launches of this family that failed since the process started (each is also printed); the forward
 /// that sees the count grow reports an error instead of computing on.
 int launch_errors();
@@ -508,6 +511,8 @@ struct MoeWin {
     int T = 0, k = 0, n_embd = 0, n_ff = 0;
     float limit = 0.0f;
     size_t down_off = 0;
+    int u_type = 0;       // the up rows' ggml type (0 or == gu_type: one type for gate and up)
+    size_t up_off = 0;    // the up rows' byte offset in the blob (a plain layer: n_ff * gu row bytes)
 };
 constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
 /// par_group: the grouping with a thread an entry (moe_win_group's par), the same arrays

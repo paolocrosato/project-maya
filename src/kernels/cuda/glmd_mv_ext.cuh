@@ -48,7 +48,7 @@ void shape_refused(const char* what, int n);
 // for them and would write zeros, so mv() (nt 1) and mv_nt() (nt > 1) refuse such a job (one hook line each).
 bool ext_mv_shape_ok(const MvJob* jobs, int n, int nt) {
     for (int i = 0; i < n; ++i)
-        if (glmd_mvq::type_ok(jobs[i].type) && (nt > 1 || jobs[i].ncol != 1)) {
+        if (glmd_mvq::type_ok(jobs[i].type) && jobs[i].type != 2 && (nt > 1 || jobs[i].ncol != 1)) {
             std::fprintf(stderr, "glm_fast mv: type %d with %d columns x %d activations unsupported (one only)\n",
                          jobs[i].type, jobs[i].ncol, nt);
             return false;
@@ -62,7 +62,7 @@ bool ext_mv_shape_ok(const MvJob* jobs, int n, int nt) {
 // (glmdsa::shexp_down_apart, whose glmdsa::shexp_fused_ok mirrors this list).
 bool ext_shared_down_ok(int t) {
     switch (t) {
-        case 8: case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 21: case 22:
+        case 2: case 8: case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 21: case 22:
         case 23: case 29: return true;
         default: shape_refused("moe_gate_up shared down type", t); return false;
     }

@@ -306,7 +306,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 - **Key environment variables:**
   - `MAYA_GLM_SLOT_KEEP=1` & `MAYA_GLM_SLOT_DAYS` (default `7`): Park conversations on disk across engine restarts.
   - `MAYA_GLM_RAM_GB` / `MAYA_GLM_RAM_HEADROOM_GB` / `MAYA_GLM_RAM_RESIDENT=1`: Control pinned RAM expert tier sizing.
-  - `MAYA_GLM_NO_MTP=1`, `MAYA_GLM_NO_SPEC=1`, `MAYA_GLM_DFLASH`: Control drafting.
+  - `MAYA_GLM_NO_MTP=1`, `MAYA_GLM_NO_SPEC=1`, `MAYA_GLM_DFLASH`: Control drafting. On a single discrete GPU `MAYA_GLM_MTP=1 MAYA_GLM_MTP_DECODE=1` loads the NextN/MTP block and decodes with MTP drafting and verify windows; `MAYA_GLM_MIXED_GPU=1` puts a mixed gate/up layer's experts in VRAM instead of the CPU lane.
   - `MAYA_GLM_KV_RESIDENT`, `MAYA_GLM_PREFIX_CUT`, `MAYA_GLM_KDA_GRAPH`: KV streaming, system-prompt prefix caching, and experimental KDA graph capture. See [docs/SETTINGS.md](SETTINGS.md).
 
 ### `maya-metal` & `maya-mm3-metal` (Apple Silicon, experimental)

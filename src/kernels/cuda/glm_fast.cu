@@ -1344,7 +1344,7 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
 #pragma unroll
             for (int r = 0; r < NR; ++r) acc[r] += dwk<T>(rows[r], kbx, iqs, xk);
         }
-    } else if constexpr (T == 8 || T == 12 || T == 13 || T == 14) {
+    } else if constexpr (T == 2 || T == 8 || T == 12 || T == 13 || T == 14) {
         // Q4_K / Q5_K / Q6_K experts (K-quant GGUFs other than Maya's): no shared-activation form yet - each row
         // takes the dense GEMV's dot (row_dot), the activation re-read per row
         for (int k = lane; k < nb * Fm::ipb; k += 32) {
@@ -1392,7 +1392,7 @@ __device__ __forceinline__ float any_row_dot(int type, const void* w, int row, c
         case kTypeF32: return row_dot_f32((const float*) w + (size_t) row * n_in, xf, n_in, lane);
         case kTypeBF16: return row_dot_bf16((const uint16_t*) w + (size_t) row * n_in, xf, n_in, lane);
 #define GF_CASE(T) case T: return row_dot<T>((const uint8_t*) w + (size_t) row * rbytes<T>(n_in), (const block_q8_1*) xq, n_in, lane);
-        GF_CASE(12) GF_CASE(13) GF_CASE(14) GF_CASE(8) GF_CASE(16) GF_CASE(18) GF_CASE(19) GF_CASE(23) GF_CASE(10) GF_CASE(11)
+        GF_CASE(2) GF_CASE(12) GF_CASE(13) GF_CASE(14) GF_CASE(8) GF_CASE(16) GF_CASE(18) GF_CASE(19) GF_CASE(23) GF_CASE(10) GF_CASE(11)
         GF_CASE(17) GF_CASE(22) GF_CASE(21) GF_CASE(29)
 #undef GF_CASE
         default: return 0.0f;
@@ -1624,7 +1624,7 @@ __device__ __forceinline__ void any_row_dot_nt(int type, const void* w, int row,
         row_dot_nt<T, NT>((const uint8_t*) w + (size_t) row * rbytes<T>(n_in), (const block_q8_1*) xq,             \
                           (size_t) (n_in / 32), n_in, lane, s);                                                     \
         return;
-        GF_CASE_NT(12) GF_CASE_NT(13) GF_CASE_NT(14) GF_CASE_NT(8) GF_CASE_NT(16) GF_CASE_NT(18) GF_CASE_NT(19)
+        GF_CASE_NT(2) GF_CASE_NT(12) GF_CASE_NT(13) GF_CASE_NT(14) GF_CASE_NT(8) GF_CASE_NT(16) GF_CASE_NT(18) GF_CASE_NT(19)
         GF_CASE_NT(23) GF_CASE_NT(10) GF_CASE_NT(11) GF_CASE_NT(17) GF_CASE_NT(22) GF_CASE_NT(21) GF_CASE_NT(29)
 #undef GF_CASE_NT
         default:
@@ -6723,13 +6723,27 @@ void shape_refused(const char* what, int n) {
 
 // Maya's list (v1.1.55): what the Flash setup and the DFlash2 drafter accept.  mv() itself serves the glm-dsa extra
 // types too (mv_type_ok's default), which only glm-dsa binds (mv_supported_ext).
-bool mv_supported(int type) { return mv_type_ok(type) != 0 && ext_mv_type_ok(type) == 0; }
+bool mv_supported(int type) { return mv_type_ok(type) != 0 && (ext_mv_type_ok(type) == 0 || type == 2); }   // (Q4_0: also Maya's own kernels, multiples columns)
 bool mv_supported_ext(int type) { return mv_type_ok(type) != 0; }   // glm-dsa B10.7: + Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/F16
 bool mv_dsa(const MvJob* jobs, int n, cudaStream_t s, int cfg) { return ext_mv_dsa(jobs, n, s, cfg); }   // glm-dsa L1-4
 
 bool moe_supported(int type) {   // moe_gate_up's and moe_down's instantiations
-    return type == 8 || type == 10 || type == 11 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 ||
-           type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29;
+    return type == 2 || type == 8 || type == 10 || type == 11 || type == 12 || type == 13 || type == 14 || type == 16 ||
+           type == 17 || type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29;
+}
+
+bool moe_mixed_supported(int gate_type, int up_type) {   // moe_gate_up_mixed's and moe_win_experts' mixed pairs
+    switch (gate_type * 100 + up_type) {
+        case 11 * 100 + 12:   // Q3_K gate, Q4_K up (Q3_K_L)
+        case 11 * 100 + 13:   // Q3_K gate, Q5_K up
+        case 12 * 100 + 14:   // Q4_K gate, Q6_K up (Q4_K_M)
+        case 13 * 100 + 14:   // Q5_K gate, Q6_K up (Q5_K_M)
+        case 16 * 100 + 18:   // IQ2_XXS gate, IQ3_XXS up
+        case 17 * 100 + 18:   // IQ2_XS gate, IQ3_XXS up
+            return true;
+        default:
+            return false;
+    }
 }
 
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed) + exl3::launch_errors(); }
@@ -8660,7 +8674,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
         case T: moe_gate_up_kernel<T><<<grid, GU_WARPS * 32, gx, s>>>(d, kk, n_embd, n_ff, limit, X, H, SD, sh_type, SH, \
                                                                       n_ff_sh, sh_out); break;
         GLMF_GU(16) GLMF_GU(18) GLMF_GU(19) GLMF_GU(23) GLMF_GU(10) GLMF_GU(11) GLMF_GU(17) GLMF_GU(22) GLMF_GU(21) GLMF_GU(29)
-        GLMF_GU(12) GLMF_GU(13) GLMF_GU(14) GLMF_GU(8)
+        GLMF_GU(12) GLMF_GU(13) GLMF_GU(14) GLMF_GU(8) GLMF_GU(2)
 #undef GLMF_GU
         default:
             std::fprintf(stderr, "glm_fast moe_gate_up: type %d unsupported\n", gu_type);
@@ -8803,7 +8817,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
 #define GLMF_DN(T) \
         case T: moe_down_kernel<T><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off, H, sh_out, out); break;
         GLMF_DN(16) GLMF_DN(18) GLMF_DN(19) GLMF_DN(23) GLMF_DN(10) GLMF_DN(11) GLMF_DN(17) GLMF_DN(22) GLMF_DN(21) GLMF_DN(29)
-        GLMF_DN(12) GLMF_DN(13) GLMF_DN(14) GLMF_DN(8)
+        GLMF_DN(12) GLMF_DN(13) GLMF_DN(14) GLMF_DN(8) GLMF_DN(2)
 #undef GLMF_DN
         default:
             std::fprintf(stderr, "glm_fast moe_down: type %d unsupported\n", d_type);
@@ -9037,36 +9051,41 @@ __global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const MAYA_G
 
 // grid (n_ff / GU_ROWS, groups): a group's expert's gate / up rows of this chunk against each member's FFN input, the
 // clamped swiglu into the member's h (moe_gate_up_kernel's rows, arithmetic and layout per member)
-template<int TG>
+// the gate rows gu_type (TG), the up rows u_type (TU) at w.up_off with their own row size (TU == TG: a plain layer)
+template<int TG, int TU = TG>
 __global__ void __launch_bounds__(GU_WARPS * 32) moe_win_gu_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     const int g = blockIdx.y, chunk = blockIdx.x;
     if (g >= *w.n_groups) return;
     constexpr int NW = GU_WARPS;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ float sg[GU_ROWS], su[GU_ROWS];
-    __shared__ uint32_t s_tab[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1];
-    load_tab<TG>(s_tab);
+    __shared__ uint32_t s_tab_g[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1];
+    __shared__ uint32_t s_tab_u[TabWords<TU>::n > 0 ? TabWords<TU>::n : 1];
+    load_tab<TG>(s_tab_g);
+    if constexpr (TU != TG) load_tab<TU>(s_tab_u);
     __syncthreads();
-    const size_t rb = rbytes<TG>(w.n_embd);
+    const size_t rbg = rbytes<TG>(w.n_embd), rbu = rbytes<TU>(w.n_embd);
     const uint8_t* blob = (const uint8_t*) w.grp_ptr[g];
     constexpr int RPW = GU_ROWS / NW;
-    const uint8_t* rows[2 * RPW];
+    const uint8_t* rg[RPW];
+    const uint8_t* ru[RPW];
 #pragma unroll
     for (int j = 0; j < RPW; ++j) {
         const int r = chunk * GU_ROWS + warp * RPW + j;
-        rows[j] = blob + (size_t) r * rb;
-        rows[RPW + j] = blob + (size_t) w.n_ff * rb + (size_t) r * rb;
+        rg[j] = blob + (size_t) r * rbg;
+        ru[j] = blob + w.up_off + (size_t) r * rbu;
     }
     for (int m = w.grp_start[g]; m < w.grp_start[g + 1]; ++m) {
         const int e = w.grp_ent[m], t = e >> 3;
         const block_q8_1* xq = (const block_q8_1*) ((const uint8_t*) w.xq + (size_t) t * w.xq_stride);
-        float s[2 * RPW];
-        rows_dot<TG, 2 * RPW>(rows, xq, w.n_embd, lane, s_tab, s);
+        float gs[RPW], us[RPW];
+        rows_dot<TG, RPW>(rg, xq, w.n_embd, lane, s_tab_g, gs);
+        rows_dot<TU, RPW>(ru, xq, w.n_embd, lane, s_tab_u, us);
         if (lane == 0) {
 #pragma unroll
             for (int j = 0; j < RPW; ++j) {
-                sg[warp * RPW + j] = s[j];
-                su[warp * RPW + j] = s[RPW + j];
+                sg[warp * RPW + j] = gs[j];
+                su[warp * RPW + j] = us[j];
             }
         }
         __syncthreads();
@@ -9130,17 +9149,27 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     const int G = w.T * w.k;   // groups at most (the blocks past the real count return at once)
     const dim3 ggu((unsigned) (w.n_ff / GU_ROWS), (unsigned) G), gdn((unsigned) (w.n_embd / DOWN_ROWS), (unsigned) G);
-    switch (gu_type) {
+    const int ut = w.u_type != 0 ? w.u_type : gu_type;
+    if (ut != gu_type) {
+        switch (gu_type * 100 + ut) {
+#define GLMF_WGUM(G, U)     case G * 100 + U: moe_win_gu_kernel<G, U><<<ggu, GU_WARPS * 32, 0, s>>>(w); break;
+            GLMF_WGUM(11, 12) GLMF_WGUM(11, 13) GLMF_WGUM(12, 14) GLMF_WGUM(13, 14) GLMF_WGUM(16, 18) GLMF_WGUM(17, 18)
+#undef GLMF_WGUM
+            default: return false;
+        }
+    } else {
+        switch (gu_type) {
 #define GLMF_WGU(T)         case T: moe_win_gu_kernel<T><<<ggu, GU_WARPS * 32, 0, s>>>(w); break;
-        GLMF_WGU(16) GLMF_WGU(18) GLMF_WGU(19) GLMF_WGU(23) GLMF_WGU(10) GLMF_WGU(11) GLMF_WGU(17) GLMF_WGU(22)
-        GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8)
+            GLMF_WGU(16) GLMF_WGU(18) GLMF_WGU(19) GLMF_WGU(23) GLMF_WGU(10) GLMF_WGU(11) GLMF_WGU(17) GLMF_WGU(22)
+            GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8) GLMF_WGU(2)
 #undef GLMF_WGU
-        default: return false;
+            default: return false;
+        }
     }
     switch (d_type) {
 #define GLMF_WDN(T)         case T: moe_win_down_kernel<T><<<gdn, 256, 0, s>>>(w); break;
         GLMF_WDN(16) GLMF_WDN(18) GLMF_WDN(19) GLMF_WDN(23) GLMF_WDN(10) GLMF_WDN(11) GLMF_WDN(17) GLMF_WDN(22)
-        GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8)
+        GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8) GLMF_WDN(2)
 #undef GLMF_WDN
         default: return false;
     }

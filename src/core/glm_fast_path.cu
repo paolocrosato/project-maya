@@ -1067,6 +1067,9 @@ bool Glm5Model::fast_setup(std::string& err) {
                     missing += P + "expert types " + std::to_string(Ly.gu_type) + "/" + std::to_string(Ly.u_type) +
                                "/" + std::to_string(Ly.d_type) + " ";
                 if (Ly.u_type != Ly.gu_type && tp_on()) missing += P + "mixed gate/up expert types under tensor parallel ";
+                if (Ly.u_type != Ly.gu_type && !gf::moe_mixed_supported(Ly.gu_type, Ly.u_type))
+                    missing += P + "mixed gate/up expert types " + std::to_string(Ly.gu_type) + "/" +
+                               std::to_string(Ly.u_type) + " (no mixed decode kernel) ";
             }
         } else {
             Ly.ffn_gate = q("ffn_gate.weight");

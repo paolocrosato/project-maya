@@ -564,6 +564,17 @@ second NVMe to make room.
   "extend the native path to the source's types" is therefore resolved by the best possible
   answer: `native_fmt` is ggml-cpu trait-driven, so the four types work as-is (ggml-cpu has
   vec_dot for every i-quant); no new dequantizers.
+* **Mixed `gate:up` quants** (llama.cpp b12600+ packs): the gate stays at the requested type while
+  up and down go one precision step higher - bartowski's Q3_K_L: gate Q3_K, up Q4_K/Q5_K, down
+  Q4_K; Q4_K_M: Q4_K gate, Q6_K up/down; IQ2_XXS: IQ2_XXS gate, IQ3_XXS up/down.  The packer
+  writes `gate:up` for a layer whose gate and up differ, and the loader (`native_fmt_mixed`), the
+  CPU lane (`native_gu_rows_split`), the batched prompt path (two MMQ products - gate rows
+  `gu_type`, up rows at `gu_bytes` -, each over activations quantized for its own type because
+  MMQ's q8_1 block ds layout follows the weight type: Q3_K/Q6_K D4, Q4_K/Q5_K DS4), the GPU decode
+  (`moe_gate_up_mixed`, `MAYA_GLM_MIXED_GPU=1`), the verify window (`moe_win_gu_kernel<TG,TU>`)
+  and the MTP draft block all take both types.  Pairs: Q3_K/Q4_K, Q3_K/Q5_K, Q4_K/Q6_K,
+  Q5_K/Q6_K, IQ2_XXS/IQ3_XXS, IQ2_XS/IQ3_XXS; a pair without a kernel is refused at load.  Tensor
+  parallel and the linked-helper prefill refuse mixed layers.
 
 ### 9.2 The IQ1_S-first milestone: pack-backed Glm5Model
 

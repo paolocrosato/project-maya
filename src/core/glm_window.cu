@@ -1077,9 +1077,21 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const gf::MoeDev mt = tok_dev(t);
                     uint8_t* hq = (uint8_t*) W.whq + (size_t) t * hq_t;
                     float* so = sh ? W.sh_out + (size_t) t * E : nullptr;
-                    gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
-                                    (const uint8_t*) W.xq + (size_t) t * W.xq_s, hq, Ly.sh_down.q, Ly.sh_down.type,
-                                    sh ? (const uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s : nullptr, FFs, so, s);
+                    if (Ly.u_type != Ly.gu_type) {
+                        // a mixed gate/up layer: the two products by their types; the shared down apart (the fused
+                        // blocks of moe_gate_up are its single-type layout)
+                        if (so != nullptr) {
+                            gf::MvJob jd{Ly.sh_down.q, (const uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, nullptr, so,
+                                         nullptr, 1.0f, Ly.sh_down.type, FFs, E};
+                            if (!gf::mv(&jd, 1, s)) { err = "glm window: shared expert down"; return false; }
+                        }
+                        gf::moe_gate_up_mixed(Ly.gu_type, Ly.u_type, mt, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+                                              Ly.gu_bytes, (const uint8_t*) W.xq + (size_t) t * W.xq_s, hq, s);
+                    } else {
+                        gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+                                        (const uint8_t*) W.xq + (size_t) t * W.xq_s, hq, Ly.sh_down.q, Ly.sh_down.type,
+                                        sh ? (const uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s : nullptr, FFs, so, s);
+                    }
                     gf::moe_down(Ly.d_type, mt, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, hq, so,
                                  W.ffn + (size_t) t * E, s);
                 }
@@ -1214,9 +1226,11 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             mw.n_ff = g.n_ff_exp;
             mw.limit = g.swiglu_exp;
             mw.down_off = Ly.down_off;
+            mw.u_type = Ly.u_type;
+            mw.up_off = Ly.gu_bytes;
             if (!gf::moe_win_experts(Ly.gu_type, Ly.d_type, mw, s)) {
                 err = "glm window: the batched experts (types " + std::to_string(Ly.gu_type) + " / " +
-                      std::to_string(Ly.d_type) + ")";
+                      std::to_string(Ly.u_type) + " / " + std::to_string(Ly.d_type) + ")";
                 return false;
             }
         }
@@ -1252,6 +1266,16 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             const x3::MoeArgs xa = x3_args(md);
             x3::moe_gate_up(xa, x, nullptr, s);
             x3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
+        } else if (Ly.u_type != Ly.gu_type) {
+            // mixed gate/up: the shared expert's down apart, the gate and up rows by their own types
+            if (Ly.sh_down.q != nullptr) {
+                const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, nullptr, F->sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
+                if (!gf::mv(&sd, 1, s)) { err = "glm window: shared expert down"; return false; }
+            }
+            gf::moe_gate_up_mixed(Ly.gu_type, Ly.u_type, md, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp, Ly.gu_bytes,
+                                  xq, F->hq, s);
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, F->hq,
+                         Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
         } else {
             gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp, xq, F->hq, Ly.sh_down.q,
                             Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
