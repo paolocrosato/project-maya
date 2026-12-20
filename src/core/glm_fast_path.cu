@@ -1707,9 +1707,19 @@ bool Glm5Model::fast_setup(std::string& err) {
         // (tools/glm_expert_prior.py) - by routing share: every layer gets a floor, then each further slot goes to the
         // layer whose next-most-routed expert serves the largest share of its lookups (early layers spread their
         // routing wide and gain the most).  MAYA_GLM_UNIFORM_SLOTS=1 keeps the uniform split (A/B).
+        // a mixed gate/up layer's experts run on the CPU lane: no VRAM slots for it (MAYA_GLM_MIXED_GPU=1: it takes
+        // VRAM slots and moe_gate_up_mixed decodes them)
+        static const bool mixed_gpu = [] {
+            const char* v = getenv("MAYA_GLM_MIXED_GPU");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const auto pooled = [&](int il) {
+            const auto& Ly = F->L[(size_t) il];
+            return Ly.moe && (Ly.u_type == Ly.gu_type || mixed_gpu);
+        };
         std::vector<int> nsl((size_t) NL, 0);
         for (int il = l0_; il < lt_; ++il)
-            if (F->L[(size_t) il].moe) nsl[(size_t) il] = per;
+            if (pooled(il)) nsl[(size_t) il] = per;
         // When the APU can hold every expert, keep exactly that many slots in each
         // layer rather than spending the capped budget on uneven partitions/spares
         // (a complete pool likewise: every layer already holds all of its experts).
@@ -1721,7 +1731,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             // highest, so VRAM fills in the profile's order (Strata's --expert-profile), above the floors
             for (size_t r = 0; r < profile_.size(); ++r) {
                 const int il = profile_[r].first;
-                if (il >= l0_ && il < lt_ && F->L[(size_t) il].moe) share[(size_t) il].push_back(1.0 / (1.0 + (double) r));
+                if (il >= l0_ && il < lt_ && pooled(il)) share[(size_t) il].push_back(1.0 / (1.0 + (double) r));
             }
             std::ifstream cf(profile_.empty() ? pack_dir_ + "/expert_counts.txt" : std::string());
             std::string line;
@@ -1729,7 +1739,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 std::istringstream ss(line);
                 int il = -1;
                 ss >> il;
-                if (il < l0_ || il >= lt_ || !F->L[(size_t) il].moe) continue;
+                if (il < l0_ || il >= lt_ || !pooled(il)) continue;
                 std::vector<double> c;
                 double v = 0, tot_c = 0;
                 while (ss >> v) {
@@ -1755,12 +1765,12 @@ bool Glm5Model::fast_setup(std::string& err) {
                 if (nm > 0) {
                     for (double& x : mean) x /= nm;
                     for (int il = l0_; il < lt_; ++il)
-                        if (F->L[(size_t) il].moe && share[(size_t) il].empty()) share[(size_t) il] = mean;
+                        if (pooled(il) && share[(size_t) il].empty()) share[(size_t) il] = mean;
                 }
             }
             bool all = true;
             for (int il = l0_; il < lt_; ++il)
-                if (F->L[(size_t) il].moe && share[(size_t) il].empty()) all = false;
+                if (pooled(il) && share[(size_t) il].empty()) all = false;
             if (all) {
                 const int cap = g.n_expert + gf::kSpares;
                 // the floor: a route's experts, the spares and the lendable tail, +16 when the budget has room for
@@ -1769,7 +1779,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 const int fl = std::min(cap, std::max(need, std::min(per, need + 16)));
                 size_t used = 0;
                 for (int il = l0_; il < lt_; ++il)
-                    if (F->L[(size_t) il].moe) {
+                    if (pooled(il)) {
                         nsl[(size_t) il] = fl;
                         used += (size_t) fl * slot_stride(il);
                     }
@@ -1777,7 +1787,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 // miss there holds up each draft: it keeps at least the per-layer equal share, whatever its share of
                 // the routes (2x V100, Maya-S: the shipped profile left it 56 slots against 154-206 for the layers
                 // around it, decode 29.8 -> 28.6 tok/s).  The others hold the floor, so the budget has room for it.
-                if (mtp_il_ >= l0_ && mtp_il_ < lt_ && F->L[(size_t) mtp_il_].moe && per > fl) {
+                if (mtp_il_ >= l0_ && mtp_il_ < lt_ && pooled(mtp_il_) && per > fl) {
                     used += (size_t) (per - fl) * slot_stride(mtp_il_);
                     nsl[(size_t) mtp_il_] = per;
                 }
@@ -1791,7 +1801,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                     int best = -1;
                     double bg = -1.0;
                     for (int il = l0_; il < lt_; ++il) {
-                        if (!F->L[(size_t) il].moe || nsl[(size_t) il] >= cap) continue;
+                        if (!pooled(il) || nsl[(size_t) il] >= cap) continue;
                         if (used + slot_stride(il) > avail) continue;
                         const double gv = gain(il);
                         if (gv > bg) {
@@ -1809,17 +1819,23 @@ bool Glm5Model::fast_setup(std::string& err) {
         int nmin = INT32_MAX, nmax = 0;
         for (int il = l0_; il < lt_; ++il)
             if (F->L[(size_t) il].moe) {
-                tot += (size_t) nsl[(size_t) il] * slot_stride(il);
-                xtot += (size_t) k_extra * slot_stride(il);
-                nmin = std::min(nmin, nsl[(size_t) il]);
-                nmax = std::max(nmax, nsl[(size_t) il]);
+                if (pooled(il)) {
+                    tot += (size_t) nsl[(size_t) il] * slot_stride(il);
+                    nmin = std::min(nmin, nsl[(size_t) il]);
+                    nmax = std::max(nmax, nsl[(size_t) il]);
+                }
+                xtot += (size_t) k_extra * slot_stride(il);   // (the prompt path's lendable tail: every MoE layer's)
             }
         // the main slots in one allocation - or, where the driver caps a single allocation below them (Windows gives
         // a 160 GiB APU carve-out in blocks of at most ~96 GiB), in several, each holding whole layers: a layer's
         // slots are addressed from its own base (P.base), never across layers
         std::vector<uint8_t*> segs;
         std::vector<int> seg_of((size_t) NL, 0);
-        const size_t main_bytes = tot - xtot;
+        // the main region holds every pooled layer's n_main slots (no tail): not tot - xtot (the tail counts every MoE
+        // layer, a mixed gate/up layer's slots are all in the xpool tail region)
+        size_t main_bytes = 0;
+        for (int il = l0_; il < lt_; ++il)
+            if (pooled(il)) main_bytes += (size_t) std::max(0, nsl[(size_t) il] - k_extra) * slot_stride(il);
         if (no_pool) {
             segs.push_back(nullptr);   // (no slots: nothing to allocate - P.base stays null and P.n 0 in every layer)
         } else if (uint8_t* one = nullptr; glmd::mmq_malloc((void**) &one, main_bytes) == 0) {   // glm-dsa B15.2: zeroed, 512-B tail
@@ -1828,12 +1844,12 @@ bool Glm5Model::fast_setup(std::string& err) {
             cudaGetLastError();
             size_t layer_max = 0;
             for (int il = l0_; il < lt_; ++il)
-                if (F->L[(size_t) il].moe)
+                if (pooled(il))
                     layer_max = std::max(layer_max, (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il));
             for (size_t cap = main_bytes / 2; segs.empty() && cap >= layer_max && layer_max > 0; cap /= 2) {
                 std::vector<size_t> sizes(1, 0);
                 for (int il = l0_; il < lt_; ++il) {
-                    if (!F->L[(size_t) il].moe) continue;
+                    if (!pooled(il)) continue;
                     const size_t lb = (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il);
                     if (sizes.back() > 0 && sizes.back() + lb > cap) sizes.push_back(0);
                     sizes.back() += lb;
@@ -1872,7 +1888,8 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (seg_of[(size_t) il] != cur_seg) b = segs[(size_t) (cur_seg = seg_of[(size_t) il])];
             P.stride = slot_stride(il);
             P.n = nl;
-            P.n_main = nl - k_extra;
+            P.n_main = std::max(0, nl - k_extra);
+            if (!pooled(il)) P.n = P.n_main = 0;   // (a mixed gate/up layer: no VRAM slots)
             P.base = b;
             P.key.assign((size_t) nl, -1);
             P.tick.assign((size_t) nl, 0);
