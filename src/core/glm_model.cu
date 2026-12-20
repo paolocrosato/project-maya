@@ -27,6 +27,7 @@
 #include "maya/kernels/glm_ffn.hpp"
 #include "maya/kernels/glm_hc.hpp"
 #include "maya/kernels/glm_kda.hpp"
+#include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/router_sigmoid.hpp"
 #include "maya/kernels/native_mmvq.hpp"
 #include "maya/kernels/iq_kernels.hpp"
@@ -2843,7 +2844,7 @@ cudaError_t maya::core::Glm5Model::pack_moe_tail(std::string& err, const std::ve
         const Shard& us = pack_shards_[(size_t) nl.up_shard];
         const Shard& ds = pack_shards_[(size_t) nl.down_shard];
         const uint8_t* gb = gs.base + nl.gate_off + (uint64_t) e * nl.fmt.gu_row * (uint64_t) g.n_ff_exp;
-        const uint8_t* ub = us.base + nl.up_off + (uint64_t) e * nl.fmt.gu_row * (uint64_t) g.n_ff_exp;
+        const uint8_t* ub = us.base + nl.up_off + (uint64_t) e * nl.fmt.u_row * (uint64_t) g.n_ff_exp;
         const uint8_t* db = ds.base + nl.down_off + (uint64_t) e * nl.fmt.d_row * (uint64_t) g.n_embd;
         maya::kernels::cpu::native_quant_act(nl.fmt, host_x_.data(), host_act_.data());
         maya::kernels::cpu::native_gu_rows_split(nl.fmt, gb, ub, act, 1, ff1, 0, (int) g.n_ff_exp, g.swiglu_exp);
@@ -2915,7 +2916,8 @@ int32_t maya::core::Glm5Model::pool_evict(int cls) {
 
 void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
     const auto& nl = pack_layers_[(size_t) layer];
-    const uint64_t gu_bytes = (uint64_t) nl.fmt.gu_row * (uint64_t) g_.n_ff_exp;   // one role
+    const uint64_t gu_bytes = (uint64_t) nl.fmt.gu_row * (uint64_t) g_.n_ff_exp;   // one role's rows
+    const uint64_t up_bytes = (uint64_t) nl.fmt.u_row * (uint64_t) g_.n_ff_exp;    // (the up rows: their own type on a mixed layer)
     const uint64_t dn_bytes = (uint64_t) nl.fmt.d_row * (uint64_t) g_.n_embd;
     const Shard& gs = pack_shards_[(size_t) nl.gate_shard];
     const Shard& us = pack_shards_[(size_t) nl.up_shard];
@@ -2951,8 +2953,8 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                 StageJob j;
                 j.src[0] = gs.base + nl.gate_off + (uint64_t) ids[i] * gu_bytes;
                 j.len[0] = gu_bytes;
-                j.src[1] = us.base + nl.up_off + (uint64_t) ids[i] * gu_bytes;
-                j.len[1] = gu_bytes;
+                j.src[1] = us.base + nl.up_off + (uint64_t) ids[i] * up_bytes;
+                j.len[1] = up_bytes;
                 j.src[2] = ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes;
                 j.len[2] = dn_bytes;
                 j.buf = stage_bufs_[(size_t) i];
@@ -2963,24 +2965,24 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                     stage_cv_.notify_one();
                 }
                 staged_dst_[i] = dst;
-                staged_len_[i] = 2 * gu_bytes + dn_bytes;
+                staged_len_[i] = gu_bytes + up_bytes + dn_bytes;
             } else if (bounce_) {
                 // pinned staging (MAYA_GLM_BOUNCE=1): CPU into the ring, then one stream-ordered
                 // device copy per miss.  Left of the default path after two driver wedges on this
                 // host; the ring drains via the sync at the head of every pool_ensure.
                 uint8_t* b = bounce_ + (size_t) (bounce_i_++ % 24) * slot_bytes_;
                 std::memcpy(b, gs.base + nl.gate_off + (uint64_t) ids[i] * gu_bytes, gu_bytes);
-                std::memcpy(b + gu_bytes, us.base + nl.up_off + (uint64_t) ids[i] * gu_bytes, gu_bytes);
-                std::memcpy(b + 2 * gu_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes);
-                cudaMemcpyAsync(dst, b, 2 * gu_bytes + dn_bytes, cudaMemcpyHostToDevice);   // glm-dsa B3.7: the blob, not slot_bytes_ (a smaller class slot overflowed)
+                std::memcpy(b + gu_bytes, us.base + nl.up_off + (uint64_t) ids[i] * up_bytes, up_bytes);
+                std::memcpy(b + gu_bytes + up_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes);
+                cudaMemcpyAsync(dst, b, gu_bytes + up_bytes + dn_bytes, cudaMemcpyHostToDevice);   // glm-dsa B3.7: the blob, not slot_bytes_ (a smaller class slot overflowed)
             } else {
                 // the verified phase-1 default: three stream-ordered copies out of the mmap'd
                 // shards (the roles share a shard but an expert's gate/up rows are not adjacent)
                 cudaMemcpyAsync(dst, gs.base + nl.gate_off + (uint64_t) ids[i] * gu_bytes, gu_bytes,
                                 cudaMemcpyHostToDevice);
-                cudaMemcpyAsync(dst + gu_bytes, us.base + nl.up_off + (uint64_t) ids[i] * gu_bytes, gu_bytes,
+                cudaMemcpyAsync(dst + gu_bytes, us.base + nl.up_off + (uint64_t) ids[i] * up_bytes, up_bytes,
                                 cudaMemcpyHostToDevice);
-                cudaMemcpyAsync(dst + 2 * gu_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes,
+                cudaMemcpyAsync(dst + gu_bytes + up_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes,
                                 cudaMemcpyHostToDevice);
             }
             ++pool_misses_;
@@ -3052,6 +3054,7 @@ bool maya::core::Glm5Model::pack_moe_tail_device(std::string& err, const std::ve
                 return va > vb;
             });
             const uint64_t gu_b = (uint64_t) nl.fmt.gu_row * (uint64_t) g.n_ff_exp;
+            const uint64_t up_b = (uint64_t) nl.fmt.u_row * (uint64_t) g.n_ff_exp;
             const uint64_t dn_b = (uint64_t) nl.fmt.d_row * (uint64_t) g.n_embd;
             const Shard& s1 = pack_shards_[(size_t) nl.gate_shard];
             const Shard& s2 = pack_shards_[(size_t) nl.up_shard];
@@ -3063,7 +3066,7 @@ bool maya::core::Glm5Model::pack_moe_tail_device(std::string& err, const std::ve
                     posix_fadvise(s1.fd, (off_t) (nl.gate_off + (uint64_t) e2 * gu_b), (off_t) gu_b,
                                   POSIX_FADV_WILLNEED);
                 if (s2.fd >= 0)
-                    posix_fadvise(s2.fd, (off_t) (nl.up_off + (uint64_t) e2 * gu_b), (off_t) gu_b,
+                    posix_fadvise(s2.fd, (off_t) (nl.up_off + (uint64_t) e2 * up_b), (off_t) up_b,
                                   POSIX_FADV_WILLNEED);
                 if (s3.fd >= 0)
                     posix_fadvise(s3.fd, (off_t) (nl.down_off + (uint64_t) e2 * dn_b), (off_t) dn_b,
@@ -3074,7 +3077,7 @@ bool maya::core::Glm5Model::pack_moe_tail_device(std::string& err, const std::ve
 #endif
     maya::kernels::quantize_q8_1_rows(A + sc_x, 1, g.n_embd, dev_xq_, nullptr);
     const maya::kernels::NativeExpertLayout L = maya::kernels::native_expert_layout(
-        nl.fmt.gu_type, nl.fmt.d_type, g.n_embd, g.n_ff_exp);
+        nl.fmt.gu_type, nl.fmt.u_type, nl.fmt.d_type, g.n_embd, g.n_ff_exp);
     if (!maya::kernels::native_expert_grouped(L, (const unsigned long long*) (plan_dev_ + offsetof(DevPlan, ptr)),
                                                 (const int32_t*) (plan_dev_ + offsetof(DevPlan, start)),
                                                 (const int32_t*) (plan_dev_ + offsetof(DevPlan, n_groups)),
@@ -3278,16 +3281,25 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         while (std::getline(ne, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
-            int layer = -1, gu = -1, dty = -1;
+            int layer = -1, dty = -1;
+            std::string gu;
             uint64_t off = 0, blob = 0, go = 0, uo = 0, dof = 0;
-            ss >> layer >> gu >> dty >> off >> blob >> go >> uo >> dof;
+            if (!(ss >> layer >> gu >> dty >> off >> blob >> go >> uo >> dof)) {
+                err = "pack: native_experts.txt: a malformed line: " + line;
+                return false;
+            }
             std::vector<std::string> names;
             std::string w;
             while (ss >> w) names.push_back(w);
             if (layer < 0 || layer >= g_.n_layers) continue;
+            int gt = -1, ut = -1;
+            if (!maya::kernels::cpu::parse_expert_types(gu, gt, ut)) {
+                err = "pack: native_experts.txt: a malformed type column: " + gu;
+                return false;
+            }
             NativeLayer nl;
             nl.layer = layer;
-            if (!maya::kernels::cpu::native_fmt(gu, dty, g_.n_embd, g_.n_ff_exp, nl.fmt, err)) return false;
+            if (!maya::kernels::cpu::native_fmt_mixed(gt, ut, dty, g_.n_embd, g_.n_ff_exp, nl.fmt, err)) return false;
             nl.gate_off = go;
             nl.up_off = uo;
             nl.down_off = dof;
@@ -3319,7 +3331,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             const char* role_tn[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
             const int role_sh[3] = {nl.gate_shard, nl.up_shard, nl.down_shard};
             const uint64_t role_of[3] = {nl.gate_off, nl.up_off, nl.down_off};
-            const int role_ty[3] = {gu, gu, dty};   // gate and up share one type; down is its own
+            const int role_ty[3] = {gt, ut, dty};   // gate, up and down each their own type (up == gate on a plain row)
             for (int ri = 0; ri < 3; ++ri) {
                 const std::string rn = "blk." + std::to_string(layer) + "." + role_tn[ri];
                 const maya::TensorInfo* ti = gfs[(size_t) role_sh[ri]]->find(rn);
@@ -4033,27 +4045,28 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     //    the CPU native path (fallback + A/B).
     dev_experts_ = !fast_mode_ && getenv("MAYA_GLM_CPU_EXPERTS") == nullptr && g_.n_exp_used <= 8;
     if (dev_experts_) {
-        size_t gu_row_max = 0, d_row_max = 0;
+        size_t gu_row_max = 0, u_row_max = 0, d_row_max = 0;
         for (const auto& nl : pack_layers_) {
             if (nl.layer < 0) continue;
             gu_row_max = std::max(gu_row_max, nl.fmt.gu_row);
+            u_row_max = std::max(u_row_max, nl.fmt.u_row);
             d_row_max = std::max(d_row_max, nl.fmt.d_row);
         }
-        slot_bytes_ = 2 * gu_row_max * (size_t) g_.n_ff_exp + d_row_max * (size_t) g_.n_embd;
+        slot_bytes_ = (gu_row_max + u_row_max) * (size_t) g_.n_ff_exp + d_row_max * (size_t) g_.n_embd;
         // SIZE CLASSES: one class per distinct (gu_row, d_row).  Uniform slots at the largest blob
         // pad ~20% of the arena (8.78 MB max vs 7.03 MB average on this pack); per-class sub-arenas
         // sized by layer-count-weighted demand recover it (~+25% slots).
-        std::map<std::pair<size_t, size_t>, int> class_ids;
+        std::map<std::tuple<size_t, size_t, size_t>, int> class_ids;   // (gu_row, u_row, d_row)
         layer_class_.assign((size_t) g_.n_layers, -1);
         std::vector<size_t> c_stride, c_weight;
         std::vector<int> c_layers;
         for (const auto& nl : pack_layers_) {
             if (nl.layer < 0) continue;
-            const auto key = std::make_pair(nl.fmt.gu_row, nl.fmt.d_row);
+            const auto key = std::make_tuple(nl.fmt.gu_row, nl.fmt.u_row, nl.fmt.d_row);
             auto it = class_ids.find(key);
             if (it == class_ids.end()) {
                 it = class_ids.emplace(key, (int) c_stride.size()).first;
-                c_stride.push_back(2 * nl.fmt.gu_row * (size_t) g_.n_ff_exp + nl.fmt.d_row * (size_t) g_.n_embd);
+                c_stride.push_back((nl.fmt.gu_row + nl.fmt.u_row) * (size_t) g_.n_ff_exp + nl.fmt.d_row * (size_t) g_.n_embd);
                 c_weight.push_back(0);
                 c_layers.push_back(0);
             }

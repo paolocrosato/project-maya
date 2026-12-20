@@ -58,6 +58,28 @@ int main() {
     }
     check(!cpu::native_fmt_mixed(GGML_TYPE_Q8_0, G, D, H, FF, same, err), "Q8_0 gate with IQ2_S up refused");
 
+    // the llama.cpp b12600+ glm5-next quants: gate keeps the requested type, up and down sit one step higher
+    // (Q4_K_M: Q4_K + Q6_K + Q6_K; IQ2_XXS: IQ2_XXS + IQ3_XXS + IQ3_XXS)
+    {
+        const struct { int g, u, d; const char* name; } pairs[] = {
+            {(int) GGML_TYPE_IQ2_XXS, (int) GGML_TYPE_IQ3_XXS, (int) GGML_TYPE_IQ3_XXS, "IQ2_XXS:IQ3_XXS/IQ3_XXS"},
+            {(int) GGML_TYPE_Q4_K, (int) GGML_TYPE_Q6_K, (int) GGML_TYPE_Q6_K, "Q4_K:Q6_K/Q6_K"},
+        };
+        for (const auto& p : pairs) {
+            cpu::NativeFmt bm;
+            check(cpu::native_fmt_mixed(p.g, p.u, p.d, H, FF, bm, err) &&
+                  bm.mixed() && bm.gu_type == p.g && bm.u_type == p.u && bm.d_type == p.d,
+                  std::string("mixed ") + p.name + ": " + err);
+            check(bm.down_off == bm.up_off + bm.u_row * FF && bm.bytes == bm.down_off + bm.d_row * H,
+                  std::string("mixed ") + p.name + " blob offsets");
+            check(bm.u_row == ggml_row_size((ggml_type) p.u, H) && bm.u_row != bm.gu_row,
+                  std::string("mixed ") + p.name + " up row size");
+        }
+        // a K-quant gate with an up whose activation format differs (Q8_0 vs Q8_K) is refused
+        check(!cpu::native_fmt_mixed(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, H, FF, same, err),
+              "Q4_K gate with Q8_0 up refused");
+    }
+
     // 2. the products: random weights, quantized per type (the i-quants with a flat importance matrix)
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);

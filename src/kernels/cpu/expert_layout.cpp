@@ -21,6 +21,23 @@ ExpertLayout g_layout;
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
+bool parse_expert_types(const std::string& col, int& gate, int& up) {
+    char* end = nullptr;
+    const long long g = std::strtoll(col.c_str(), &end, 10);
+    if (end == col.c_str() || *end == 0) {
+        if (end == col.c_str()) return false;
+        gate = up = (int) g;
+        return true;
+    }
+    if (*end != ':') return false;
+    const char* u0 = end + 1;
+    const long long u = std::strtoll(u0, &end, 10);
+    if (end == u0 || *end != 0) return false;
+    gate = (int) g;
+    up = (int) u;
+    return true;
+}
+
 #if !defined(MAYA_X86)
 bool cpu_avx512_ok() { return false; }
 bool cpu_avx512bw_ok() { return false; }
@@ -229,29 +246,22 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             continue;
         }
         std::istringstream ss(line);
-        long long l = -1, gt = -1, ut = -1, dt = -1;
+        long long l = -1, dt = -1;
+        int gt = -1, ut = -1;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        // the type column: one gate/up type, or "gate:up" on a mixed layer (unsloth's Qwen3.8 UD-IQ1_S blk.18)
+        // the type column: one gate/up type, or "gate:up" on a mixed layer (unsloth's Qwen3.8 UD-IQ1_S blk.18,
+        // llama.cpp b12600+ glm5-next quants)
         std::string gu;
-        bool gu_ok = false;
-        if (ss >> l >> gu) {
-            char* end = nullptr;
-            gt = std::strtoll(gu.c_str(), &end, 10);
-            ut = gt;
-            if (end != gu.c_str() && *end == ':') {
-                const char* u0 = end + 1;
-                ut = std::strtoll(u0, &end, 10);
-                gu_ok = end != u0 && *end == 0;
-            } else {
-                gu_ok = end != gu.c_str() && *end == 0;
-            }
+        if (!(ss >> l >> gu)) {
+            err = "native_experts.txt: a malformed line: " + line;
+            return false;
         }
-        if (!gu_ok || !(ss >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        if (!parse_expert_types(gu, gt, ut) || !(ss >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
         NativeFmt f;
-        if (!native_fmt_mixed((int) gt, (int) ut, (int) dt, H, FF, f, err)) return false;
+        if (!native_fmt_mixed(gt, ut, (int) dt, H, FF, f, err)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

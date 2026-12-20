@@ -69,5 +69,8 @@ void act_quant_any(const float* x, int n, ActQ& a);
 const ExpertLayout& expert_layout();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+/// An expert type column of native_experts.txt: "gu" (gate and up one type) or "gate:up" (a mixed layer).  Sets
+/// `gate` and `up` (up == gate for the plain form); false on a malformed column (non-numeric, empty side, trailing).
+bool parse_expert_types(const std::string& col, int& gate, int& up);
 
 }  // namespace maya::kernels::cpu
