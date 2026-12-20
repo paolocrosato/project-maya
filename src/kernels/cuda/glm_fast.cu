@@ -8688,6 +8688,8 @@ void moe_gate_up_mixed(int gate_type, int up_type, const MoeDev& d_in, int k, in
     case TG * 100 + TU:                                                                                            \
         moe_gate_up_mixed_kernel<TG, TU><<<grid, GU_WARPS * 32, 0, s>>>(d, k, n_embd, n_ff, limit, up_off, X, H);  \
         break;
+        GLMF_GUM(11, 12)   // Q3_K_L: Q3_K gate, Q4_K up (and Q3_K/Q5_K)
+        GLMF_GUM(11, 13)   // Q3_K_L: Q3_K gate, Q5_K up
         GLMF_GUM(12, 14)   // Q4_K_M: Q4_K gate, Q6_K up
         GLMF_GUM(13, 14)   // Q5_K_M: Q5_K gate, Q6_K up
         GLMF_GUM(16, 18)   // IQ2_XXS: IQ2_XXS gate, IQ3_XXS up
